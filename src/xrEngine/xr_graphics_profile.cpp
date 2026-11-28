@@ -242,6 +242,12 @@ bool Refuse(const char* command, const char* args)
     return true;
 }
 
+void ExecuteUnlocked(const char* cmd)
+{
+    Bypass bypass;
+    Console->Execute(cmd);
+}
+
 void ApplyProfile(const char* why)
 {
     if (!Gfx::Enabled())

@@ -214,6 +214,9 @@ NSString* const kLayoutKey = @"anomaly.touch.layout.v1";
 NSString* const kOpacityKey = @"anomaly.touch.opacity";
 NSString* const kLookKey = @"anomaly.touch.look";
 NSString* const kMoreMenuKey = @"anomaly.touch.moreMenu";
+NSString* const kRenderScaleKey = @"anomaly.video.renderScale"; // 0 or missing = the graphics profile's own
+NSString* const kFpsKey = @"anomaly.video.fps";
+constexpr float kScaleMin = 0.35f, kScaleMax = 1.0f, kScaleStep = 0.05f; // r__render_scale's range in this build
 
 struct Geo
 {
@@ -256,6 +259,9 @@ struct Track
 @property(nonatomic) BOOL editing;
 - (void)rebuild;
 - (void)releaseAll;
+- (void)attachFpsTo:(UIView*)host;
+- (void)keepOnTop;
+- (void)tick;
 @end
 
 @implementation XRTouchOverlay
@@ -277,6 +283,17 @@ struct Track
 	UIStackView* _toolbar;
 	UILabel* _status;
 	bool _stickKeys[4]; // W S A D
+	// video: render scale and the fps counter
+	float _scale;        // the player's r__render_scale, 0 = the profile's
+	float _profileScale; // what the profile set (first value seen)
+	double _nextScaleCheck;
+	bool _showFps;
+	UILabel* _fpsLabel;
+	UIButton* _fpsButton;
+	UIButton* _resAutoButton;
+	int _frames;
+	double _fpsStart;
+	float _fpsValue;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame
@@ -293,6 +310,24 @@ struct Track
 		_opacity = [ud objectForKey:kOpacityKey] ? [ud floatForKey:kOpacityKey] : 0.6f;
 		_look = [ud objectForKey:kLookKey] ? [ud floatForKey:kLookKey] : 1.0f;
 		_moreMenu = [ud boolForKey:kMoreMenuKey];
+		_scale = [ud floatForKey:kRenderScaleKey];
+		if (_scale > 0)
+			_scale = std::min(kScaleMax, std::max(kScaleMin, _scale));
+		_profileScale = 0;
+		_nextScaleCheck = 0;
+		_showFps = [ud boolForKey:kFpsKey];
+		_frames = 0;
+		_fpsStart = 0;
+		_fpsValue = 0;
+		_fpsLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+		_fpsLabel.textColor = UIColor.whiteColor;
+		_fpsLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
+		_fpsLabel.textAlignment = NSTextAlignmentCenter;
+		_fpsLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
+		_fpsLabel.layer.cornerRadius = 5;
+		_fpsLabel.clipsToBounds = YES;
+		_fpsLabel.userInteractionEnabled = NO;
+		_fpsLabel.hidden = !_showFps;
 		for (bool& k : _stickKeys)
 			k = false;
 
@@ -641,10 +676,23 @@ struct Track
 		[self toolButton:@"Reset btn" action:@selector(resetSelected)], [self toolButton:@"Reset all" action:@selector(resetLayout)],
 		[self toolButton:@"Done" action:@selector(endEditing)],
 	];
-	_toolbar = [[UIStackView alloc] initWithArrangedSubviews:buttons];
-	_toolbar.axis = UILayoutConstraintAxisHorizontal;
+	UIStackView* row1 = [[UIStackView alloc] initWithArrangedSubviews:buttons];
+	row1.axis = UILayoutConstraintAxisHorizontal;
+	row1.spacing = 5;
+	row1.distribution = UIStackViewDistributionFillProportionally;
+	NSArray* video = @[
+		[self toolButton:@"Res −" action:@selector(resDown)], [self toolButton:@"Res +" action:@selector(resUp)],
+		(_resAutoButton = [self toolButton:@"Res: Auto" action:@selector(resAuto)]),
+		(_fpsButton = [self toolButton:@"FPS: Off" action:@selector(toggleFps)]),
+	];
+	UIStackView* row2 = [[UIStackView alloc] initWithArrangedSubviews:video];
+	row2.axis = UILayoutConstraintAxisHorizontal;
+	row2.spacing = 5;
+	row2.distribution = UIStackViewDistributionFillProportionally;
+	_toolbar = [[UIStackView alloc] initWithArrangedSubviews:@[ row1, row2 ]];
+	_toolbar.axis = UILayoutConstraintAxisVertical;
+	_toolbar.alignment = UIStackViewAlignmentCenter;
 	_toolbar.spacing = 5;
-	_toolbar.distribution = UIStackViewDistributionFillProportionally;
 	_toolbar.hidden = YES;
 	[self addSubview:_toolbar];
 
@@ -667,11 +715,18 @@ struct Track
 	if (!self.editing)
 		return;
 	[_moreStyleButton setTitle:_moreMenu ? @"More: Menu" : @"More: Row" forState:UIControlStateNormal];
+	[_fpsButton setTitle:_showFps ? @"FPS: On" : @"FPS: Off" forState:UIControlStateNormal];
+	_resAutoButton.alpha = _scale > 0 ? 1.0 : 0.5;
 	const CGSize fit = [_toolbar systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
 	const CGFloat w = std::min(fit.width, _geo.aw);
 	_toolbar.frame = CGRectMake(_geo.sL + (_geo.aw - w) / 2, _geo.sT + 4, w, fit.height);
 	NSString* sel = _selected >= 0 ? [NSString stringWithFormat:@"Selected: %s", _items[_selected].def.label] : @"Drag to move · drop on More to tuck away · drag out of the row to bring back";
-	_status.text = [NSString stringWithFormat:@"  %@   ·   Opacity %d%%   ·   Look speed %.2fx  ", sel, int(std::lround(_opacity * 100)), _look];
+	const float scale = [self shownScale];
+	const CGFloat px = self.window.screen ? self.window.screen.nativeScale : UIScreen.mainScreen.nativeScale;
+	NSString* res = scale > 0 ? [NSString stringWithFormat:@"Render %d%% (%dx%d)%s", int(std::lround(scale * 100)), int(_geo.W * px * scale),
+	                                                       int(_geo.H * px * scale), _scale > 0 ? "" : " auto"]
+	                          : @"Render auto";
+	_status.text = [NSString stringWithFormat:@"  %@   ·   Opacity %d%%   ·   Look %.2fx   ·   %@  ", sel, int(std::lround(_opacity * 100)), _look, res];
 	[_status sizeToFit];
 	CGRect sf = _status.frame;
 	sf.size.height += 6;
@@ -745,6 +800,116 @@ struct Track
 - (void)fadeUp { _opacity = std::min(1.0f, _opacity + 0.1f); [self changed]; }
 - (void)lookDown { _look = std::max(0.25f, _look - 0.25f); [self changed]; }
 - (void)lookUp { _look = std::min(5.0f, _look + 0.25f); [self changed]; }
+
+// ---- video ----
+- (float)shownScale
+{
+	if (_scale > 0)
+		return _scale;
+	const float cur = xr_touch::EngineRenderScale();
+	return cur > 0 ? cur : _profileScale;
+}
+
+- (void)setScale:(float)scale
+{
+	_scale = scale;
+	[NSUserDefaults.standardUserDefaults setFloat:_scale forKey:kRenderScaleKey];
+	_nextScaleCheck = 0; // applied on the next frame, from the engine's input update like a menu option
+	[self setNeedsLayout];
+}
+
+- (void)resDown
+{
+	const float base = [self shownScale] > 0 ? [self shownScale] : 0.5f;
+	[self setScale:std::max(kScaleMin, std::round((base - kScaleStep) * 20.f) / 20.f)];
+}
+
+- (void)resUp
+{
+	const float base = [self shownScale] > 0 ? [self shownScale] : 0.5f;
+	[self setScale:std::min(kScaleMax, std::round((base + kScaleStep) * 20.f) / 20.f)];
+}
+
+- (void)resAuto
+{
+	[self setScale:0];
+	if (_profileScale > 0)
+		xr_touch::EngineSetRenderScale(_profileScale);
+}
+
+- (void)toggleFps
+{
+	_showFps = !_showFps;
+	[NSUserDefaults.standardUserDefaults setBool:_showFps forKey:kFpsKey];
+	_fpsLabel.hidden = !_showFps;
+	[self updateFpsLabel];
+	[self setNeedsLayout];
+}
+
+- (void)attachFpsTo:(UIView*)host
+{
+	[host addSubview:_fpsLabel];
+	[self updateFpsLabel];
+}
+
+- (void)updateFpsLabel
+{
+	if (!_showFps)
+		return;
+	_fpsLabel.text = [NSString stringWithFormat:@"%d fps", int(std::lround(_fpsValue))];
+	[_fpsLabel sizeToFit];
+	UIView* host = _fpsLabel.superview;
+	const UIEdgeInsets in = host ? host.safeAreaInsets : UIEdgeInsetsZero;
+	CGRect f = _fpsLabel.frame;
+	f.size.width += 10;
+	f.size.height += 4;
+	f.origin = CGPointMake(in.left + 6, in.top + 4);
+	_fpsLabel.frame = f;
+}
+
+// SDL may add its Metal view after us: the overlay on top, the fps counter above it
+- (void)keepOnTop
+{
+	UIView* host = self.superview;
+	if (!host)
+		return;
+	NSArray* sv = host.subviews;
+	if (sv.count >= 2 && sv.lastObject == _fpsLabel && sv[sv.count - 2] == self)
+		return;
+	[host bringSubviewToFront:self];
+	[host bringSubviewToFront:_fpsLabel];
+}
+
+// Once per frame (xr_touch::Update): counts frames for the fps counter, keeps the player's render scale applied (the profile
+// sets its own again at start and at a quality/performance change).
+- (void)tick
+{
+	const double now = CACurrentMediaTime();
+	++_frames;
+	if (_fpsStart == 0)
+		_fpsStart = now;
+	else if (now - _fpsStart >= 0.5)
+	{
+		_fpsValue = float(_frames / (now - _fpsStart));
+		_frames = 0;
+		_fpsStart = now;
+		[self updateFpsLabel];
+	}
+	if (now < _nextScaleCheck || _mode == xr_touch::ModeHidden)
+		return;
+	_nextScaleCheck = now + 1.0;
+	const float cur = xr_touch::EngineRenderScale();
+	if (cur <= 0)
+		return;
+	if (_profileScale == 0)
+		_profileScale = cur;
+	if (_scale > 0 && std::fabs(cur - _scale) > 0.004f)
+	{
+		SDL_Log("touch controls: render scale %.3f -> %.3f", cur, _scale);
+		xr_touch::EngineSetRenderScale(_scale);
+		[self setNeedsLayout];
+	}
+}
 
 - (void)resetLayout
 {
@@ -1138,6 +1303,7 @@ void Install(SDL_Window* window)
 	g_window_id = SDL_GetWindowID(window);
 	g_overlay = [[XRTouchOverlay alloc] initWithFrame:host.bounds];
 	[host addSubview:g_overlay];
+	[g_overlay attachFpsTo:host];
 	g_resign_observer = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification
 	                                                                    object:nil
 	                                                                     queue:NSOperationQueue.mainQueue
@@ -1166,9 +1332,8 @@ void xr_touch::Update(SDL_Window* window, Mode mode)
 		if (!g_overlay)
 			return;
 	}
-	UIView* host = g_overlay.superview;
-	if (host && host.subviews.lastObject != g_overlay)
-		[host bringSubviewToFront:g_overlay]; // SDL may add its Metal view after us
+	[g_overlay keepOnTop];
 	g_window_id = SDL_GetWindowID(window);
 	g_overlay.mode = int(mode);
+	[g_overlay tick];
 }

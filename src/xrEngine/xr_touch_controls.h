@@ -21,4 +21,9 @@ enum Mode
 
 // Once per frame from CInput (main thread). Installs the overlay on first use.
 void Update(SDL_Window* window, Mode mode);
+
+// Engine hooks the overlay calls (xr_input_sdl.cpp): the 3D render scale (r__render_scale, 0 when unknown), set past the
+// graphics profile's lock from the editor's Res buttons.
+float EngineRenderScale();
+void EngineSetRenderScale(float scale);
 } // namespace xr_touch

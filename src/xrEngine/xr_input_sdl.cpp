@@ -44,6 +44,25 @@
 #ifdef XR_TOUCH_CONTROLS
 #include "IGame_Level.h"
 #include "xr_touch_controls.h"
+#include "XR_IOConsole.h"
+#include "xr_graphics_profile.h"
+
+float xr_touch::EngineRenderScale()
+{
+    if (!Console || !Console->GetCommand("r__render_scale"))
+        return 0.f;
+    float lo = 0.f, hi = 0.f;
+    return Console->GetFloat("r__render_scale", lo, hi);
+}
+
+void xr_touch::EngineSetRenderScale(float scale)
+{
+    if (!Console || !Console->GetCommand("r__render_scale"))
+        return;
+    string64 cmd;
+    xr_sprintf(cmd, "r__render_scale %.3f", scale);
+    xr_gfx::ExecuteUnlocked(cmd);
+}
 #endif
 
 // Defined in Xr_input.cpp
