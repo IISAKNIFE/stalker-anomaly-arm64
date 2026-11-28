@@ -27,7 +27,7 @@ enum Kind
 	KStick,      // movement stick -> W A S D
 	KEdit,       // opens the layout editor
 	KMore,       // slides out the row of tucked-away buttons
-	KBack,       // Esc, shown only while a menu is up
+	KBack,       // Esc, shown while a menu is up (and in the editor)
 };
 
 struct Def
@@ -129,7 +129,7 @@ std::vector<Def> MakeDefs()
 	for (int i = 0; i < 6; ++i)
 		add(weapons[i].id, weapons[i].label, weapons[i].sym, weapons[i].k, weapons[i].code, "bc", -2.5f * 11.f + i * 11.f, 6, 9, 7);
 
-	add("back", "Back", "chevron.backward", KBack, SDL_SCANCODE_ESCAPE, "tl", 6, 7, 10, 0);
+	add("back", "Back", "chevron.backward", KBack, SDL_SCANCODE_ESCAPE, "tl", 6, 20, 10, 0); // under Inv: menus show every button
 	return v;
 }
 
@@ -549,10 +549,8 @@ struct Track
 
 - (BOOL)itemVisible:(const Item&)it
 {
-	if (self.mode == xr_touch::ModeMenu && !self.editing)
-		return it.def.kind == KBack;
 	if (it.def.kind == KBack)
-		return NO;
+		return self.mode == xr_touch::ModeMenu || self.editing;
 	if (it.inMore)
 		return self.editing || _moreOpen;
 	if (it.def.kind == KMore && !self.editing)
@@ -572,7 +570,7 @@ struct Track
 	CGRect r = CGRectNull;
 	for (size_t k = 0; k < list.size(); ++k)
 		r = CGRectUnion(r, [self moreSlot:int(k)]);
-	const bool open = !list.empty() && (self.editing || _moreOpen) && !(self.mode == xr_touch::ModeMenu && !self.editing);
+	const bool open = !list.empty() && (self.editing || _moreOpen);
 	_morePanel.hidden = !open;
 	if (open)
 	{
@@ -801,12 +799,13 @@ struct Track
 {
 	if (mode == _mode)
 		return;
-	if (self.editing && mode != xr_touch::ModeGameplay)
+	if (self.editing && mode == xr_touch::ModeHidden)
 	{
 		self.editing = NO;
 		_selected = -1;
 		[self saveLayout];
 	}
+	SDL_Log("touch controls: mode %d -> %d", _mode, mode);
 	_mode = mode;
 	[self releaseAll];
 	self.hidden = mode == xr_touch::ModeHidden;
@@ -835,7 +834,7 @@ struct Track
 	UIView* v = [super hitTest:point withEvent:event];
 	if (self.mode == xr_touch::ModeMenu && !self.editing)
 	{
-		// only the Back button belongs to us; everything else goes to the game's own touch handling
+		// the buttons belong to us; touches off them go to the game's own touch handling (the menu cursor)
 		return [self itemAt:point] >= 0 ? self : nil;
 	}
 	return v;

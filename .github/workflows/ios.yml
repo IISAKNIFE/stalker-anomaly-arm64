@@ -16,7 +16,26 @@ jobs:
         run: git submodule update --init --depth 1 external/SDL external/openal-soft external/LuaJIT external/ogg external/vorbis external/theora external/SPIRV-Cross external/vkd3d external/sse2neon external/libarchive external/xz "src/3rd party/optick-git"
 
       - name: Tools
-        run: brew install ninja || true
+        run: brew install ninja ccache || true
+
+      # Compiler cache: a rebuild only compiles what changed (the checkout resets file times, so Xcode alone can't).
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-ios-${{ github.run_id }}
+          restore-keys: ccache-ios-
+
+      - name: ccache setup
+        run: |
+          mkdir -p ~/ccbin ~/.ccache
+          printf '#!/bin/sh\nexec ccache "%s" "$@"\n' "$(xcrun -f clang)" > ~/ccbin/clang
+          printf '#!/bin/sh\nexec ccache "%s" "$@"\n' "$(xcrun -f clang++)" > ~/ccbin/clang++
+          chmod +x ~/ccbin/clang ~/ccbin/clang++
+          ccache --set-config=cache_dir=$HOME/.ccache
+          ccache --set-config=max_size=6G
+          ccache --set-config=depend_mode=true
+          ccache --set-config=sloppiness=pch_defines,time_macros,include_file_mtime,include_file_ctime,modules,clang_index_store,system_headers
+          ccache -z
 
       - name: Configure
         run: cmake --preset ios-arm64 -DANOMALY_BUILD_ALL_MODULES=ON -DANOMALY_IOS_LUAJIT_JIT=ON -DCMAKE_XCODE_GENERATE_SCHEME=ON
@@ -26,9 +45,18 @@ jobs:
           xcodebuild -project build/ios-arm64/AnomalyPort.xcodeproj -list
           xcodebuild -project build/ios-arm64/AnomalyPort.xcodeproj -scheme anomaly \
             -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO build > build.log 2>&1 || {
+            -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
+            CC="$HOME/ccbin/clang" CXX="$HOME/ccbin/clang++" LD="$(xcrun -f clang)" LDPLUSPLUS="$(xcrun -f clang++)" \
+            build > build.log 2>&1 || {
               grep -n -B2 -A6 "error:" build.log | head -n 300; tail -n 60 build.log; exit 1; }
           tail -n 30 build.log
+          ccache -s
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: ~/.ccache
+          key: ccache-ios-${{ github.run_id }}
 
       - name: Package IPA
         run: |

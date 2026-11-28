@@ -14,9 +14,9 @@ namespace xr_touch
 {
 enum Mode
 {
-	ModeHidden,   // no level, or a controller is connected
+	ModeHidden,   // a level is precaching, or a controller is being played
 	ModeGameplay, // full set of buttons; touches no longer reach the SDL view
-	ModeMenu,     // a dialog with a cursor is up: only a Back (Esc) button, every other touch goes to the game
+	ModeMenu,     // main menu or a dialog with a cursor: every button plus Back (Esc), other touches go to the game
 };
 
 // Once per frame from CInput (main thread). Installs the overlay on first use.
