@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Submodules
-        run: git submodule update --init --depth 1 external/SDL external/openal-soft external/LuaJIT external/ogg external/vorbis external/theora external/SPIRV-Cross external/vkd3d external/sse2neon
+        run: git submodule update --init --depth 1 external/SDL external/openal-soft external/LuaJIT external/ogg external/vorbis external/theora external/SPIRV-Cross external/vkd3d external/sse2neon external/libarchive external/xz "src/3rd party/optick-git"
 
       - name: Tools
         run: brew install ninja || true
