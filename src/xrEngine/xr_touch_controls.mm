@@ -1,9 +1,14 @@
-// On-screen touch controls for iPhone. See xr_touch_controls.h.
+// On-screen touch controls for iPhone, built as the add-on Frameworks/libxrtouch.dylib (tools/xrtouch/build.sh).
+// See xr_touch_controls.h.
 //
-// Only Apple and SDL headers here (no engine headers): the Win32 shim's BOOL clashes with Objective-C's.
+// Only Apple and SDL headers here (no engine headers): the Win32 shim's BOOL clashes with Objective-C's. SDL is used for
+// its types and constants only; every SDL and engine call goes through the host table the engine passes in.
 
 #import <UIKit/UIKit.h>
 #include <SDL3/SDL.h>
+
+#include <cstdarg>
+#include <cstdio>
 
 #include <algorithm>
 #include <cmath>
@@ -136,6 +141,18 @@ std::vector<Def> MakeDefs()
 // ---------------------------------------------------------------------------------------------------------------
 // Events into SDL (thread-safe; CInput reads them like a hardware keyboard and mouse)
 // ---------------------------------------------------------------------------------------------------------------
+const xr_touch_host* g_host = nullptr;
+
+void Log(const char* fmt, ...)
+{
+	char buf[512];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, args);
+	va_end(args);
+	g_host->log(buf);
+}
+
 SDL_WindowID g_window_id = 0;
 constexpr SDL_MouseID kTouchMouse = 7; // any id that is not SDL_TOUCH_MOUSEID / SDL_PEN_MOUSEID: CInput ignores those in the world
 int g_key_count[SDL_SCANCODE_COUNT] = {};
@@ -153,13 +170,13 @@ void PushKey(int sc, bool down)
 	SDL_Event e;
 	SDL_zero(e);
 	e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
-	e.key.timestamp = SDL_GetTicksNS();
+	e.key.timestamp = g_host->ticks_ns();
 	e.key.windowID = g_window_id;
 	e.key.scancode = SDL_Scancode(sc);
-	e.key.key = SDL_GetKeyFromScancode(SDL_Scancode(sc), SDL_KMOD_NONE, false);
+	e.key.key = SDL_Keycode(g_host->key_from_scancode(sc));
 	e.key.down = down;
 	e.key.repeat = false;
-	SDL_PushEvent(&e);
+	g_host->push_event(&e);
 }
 
 void PushMouse(int button, bool down)
@@ -174,13 +191,13 @@ void PushMouse(int button, bool down)
 	SDL_Event e;
 	SDL_zero(e);
 	e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
-	e.button.timestamp = SDL_GetTicksNS();
+	e.button.timestamp = g_host->ticks_ns();
 	e.button.windowID = g_window_id;
 	e.button.which = kTouchMouse;
 	e.button.button = Uint8(button);
 	e.button.down = down;
 	e.button.clicks = 1;
-	SDL_PushEvent(&e);
+	g_host->push_event(&e);
 }
 
 void PushLook(float dx, float dy)
@@ -190,12 +207,12 @@ void PushLook(float dx, float dy)
 	SDL_Event e;
 	SDL_zero(e);
 	e.type = SDL_EVENT_MOUSE_MOTION;
-	e.motion.timestamp = SDL_GetTicksNS();
+	e.motion.timestamp = g_host->ticks_ns();
 	e.motion.windowID = g_window_id;
 	e.motion.which = kTouchMouse;
 	e.motion.xrel = dx;
 	e.motion.yrel = dy;
-	SDL_PushEvent(&e);
+	g_host->push_event(&e);
 }
 
 void ReleaseEverything()
@@ -257,7 +274,6 @@ struct Track
 @interface XRTouchOverlay : UIView
 @property(nonatomic) int mode;
 @property(nonatomic) BOOL editing;
-- (void)rebuild;
 - (void)releaseAll;
 - (void)attachFpsTo:(UIView*)host;
 - (void)keepOnTop;
@@ -806,7 +822,7 @@ struct Track
 {
 	if (_scale > 0)
 		return _scale;
-	const float cur = xr_touch::EngineRenderScale();
+	const float cur = g_host->render_scale();
 	return cur > 0 ? cur : _profileScale;
 }
 
@@ -834,7 +850,7 @@ struct Track
 {
 	[self setScale:0];
 	if (_profileScale > 0)
-		xr_touch::EngineSetRenderScale(_profileScale);
+		g_host->set_render_scale(_profileScale);
 }
 
 - (void)toggleFps
@@ -898,15 +914,15 @@ struct Track
 	if (now < _nextScaleCheck || _mode == xr_touch::ModeHidden)
 		return;
 	_nextScaleCheck = now + 1.0;
-	const float cur = xr_touch::EngineRenderScale();
+	const float cur = g_host->render_scale();
 	if (cur <= 0)
 		return;
 	if (_profileScale == 0)
 		_profileScale = cur;
 	if (_scale > 0 && std::fabs(cur - _scale) > 0.004f)
 	{
-		SDL_Log("touch controls: render scale %.3f -> %.3f", cur, _scale);
-		xr_touch::EngineSetRenderScale(_scale);
+		Log("touch controls: render scale %.3f -> %.3f", cur, _scale);
+		g_host->set_render_scale(_scale);
 		[self setNeedsLayout];
 	}
 }
@@ -970,7 +986,7 @@ struct Track
 		_selected = -1;
 		[self saveLayout];
 	}
-	SDL_Log("touch controls: mode %d -> %d", _mode, mode);
+	Log("touch controls: mode %d -> %d", _mode, mode);
 	_mode = mode;
 	[self releaseAll];
 	self.hidden = mode == xr_touch::ModeHidden;
@@ -1293,14 +1309,11 @@ XRTouchOverlay* g_overlay = nil;
 bool g_disabled = false;
 id g_resign_observer = nil;
 
-void Install(SDL_Window* window)
+void Install(UIWindow* ui_window)
 {
-	SDL_PropertiesID props = SDL_GetWindowProperties(window);
-	UIWindow* ui_window = (__bridge UIWindow*)SDL_GetPointerProperty(props, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr);
 	UIView* host = ui_window.rootViewController.view;
 	if (!host)
 		return;
-	g_window_id = SDL_GetWindowID(window);
 	g_overlay = [[XRTouchOverlay alloc] initWithFrame:host.bounds];
 	[host addSubview:g_overlay];
 	[g_overlay attachFpsTo:host];
@@ -1310,30 +1323,39 @@ void Install(SDL_Window* window)
 	                                                                usingBlock:^(NSNotification*) {
 		                                                                [g_overlay releaseAll];
 	                                                                }];
-	SDL_Log("touch controls: overlay installed (%.0fx%.0f)", host.bounds.size.width, host.bounds.size.height);
+	Log("touch controls: overlay installed (%.0fx%.0f)", host.bounds.size.width, host.bounds.size.height);
 }
 } // namespace
 
-void xr_touch::Update(SDL_Window* window, Mode mode)
+extern "C" __attribute__((visibility("default"))) int xr_touch_init(const xr_touch_host* host)
 {
-	if (g_disabled || !window)
+	if (!host || host->api != XR_TOUCH_API)
+		return XR_TOUCH_API;
+	g_host = host;
+	Log("touch controls: add-on built " __DATE__ " " __TIME__);
+	return XR_TOUCH_API;
+}
+
+extern "C" __attribute__((visibility("default"))) void xr_touch_update(void* ui_window, uint32_t window_id, int mode)
+{
+	if (g_disabled || !g_host || !ui_window)
 		return;
 	if (![NSThread isMainThread])
 	{
 		g_disabled = true; // UIKit is main-thread only; never seen on iOS, where SDL runs the game on the main thread
-		SDL_Log("touch controls: not on the main thread, disabled");
+		Log("touch controls: not on the main thread, disabled");
 		return;
 	}
 	if (!g_overlay)
 	{
-		if (mode == ModeHidden)
+		if (mode == xr_touch::ModeHidden)
 			return;
-		Install(window);
+		Install((__bridge UIWindow*)ui_window);
 		if (!g_overlay)
 			return;
 	}
 	[g_overlay keepOnTop];
-	g_window_id = SDL_GetWindowID(window);
-	g_overlay.mode = int(mode);
+	g_window_id = window_id;
+	g_overlay.mode = mode;
 	[g_overlay tick];
 }
