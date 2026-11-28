@@ -188,7 +188,9 @@ public:
         sc.height = d->Height;
         sc.format = d->Format;
         sc.bufferCount = d->BufferCount;
-        sc.allowReadback = (d->BufferUsage & DXGI_USAGE_SHADER_INPUT) != 0;
+        // always readable: R4 copies the back buffer into the 3D PDA's screen (RenderToTarget), and a copy out of a
+        // framebufferOnly drawable gives garbage (rotated tiles, magenta) on the iPhone; only a screenshot frame worked
+        sc.allowReadback = true;
         HRESULT hr = CreateSwapChain(dev, &sc, pp);
         dev->Release();
         return hr;
