@@ -26,6 +26,7 @@ enum Kind
 	KMouseLatch, // tap: mouse button down, tap again: up (aim)
 	KStick,      // movement stick -> W A S D
 	KEdit,       // opens the layout editor
+	KMore,       // slides out the row of tucked-away buttons
 	KBack,       // Esc, shown only while a menu is up
 };
 
@@ -106,6 +107,7 @@ std::vector<Def> MakeDefs()
 	};
 	for (int i = 0; i < 4; ++i)
 		add(top_right[i].id, top_right[i].label, top_right[i].sym, top_right[i].k, top_right[i].code, "tr", 6 + i * 12.5f, 7, 10, 0);
+	add("more", "More", "ellipsis", KMore, 0, "tr", 6 + 4 * 12.5f, 7, 10, 0);
 
 	const Ring quick[] = {
 		{"q1", "Quick 1", "cross.case.fill", KKey, SDL_SCANCODE_F1},
@@ -211,6 +213,7 @@ constexpr float kLookCountsPerPoint = 4.f; // at look speed 1.0
 NSString* const kLayoutKey = @"anomaly.touch.layout.v1";
 NSString* const kOpacityKey = @"anomaly.touch.opacity";
 NSString* const kLookKey = @"anomaly.touch.look";
+NSString* const kMoreMenuKey = @"anomaly.touch.moreMenu";
 
 struct Geo
 {
@@ -225,7 +228,9 @@ struct Item
 	Def def;
 	CGFloat fx = .5f, fy = .5f; // centre, as a fraction of the safe area
 	CGFloat d = 40, h = 0;      // size in points; h > 0 = rectangle
-	bool hidden = false;
+	bool inMore = false;   // tucked into the More row instead of sitting on screen
+	int order = 0;         // place in the More row
+	bool dragging = false; // editor: follows the finger even while in More
 	bool latched = false;
 	UIView* view = nil;
 	UIImageView* icon = nil;
@@ -261,6 +266,10 @@ struct Track
 	CGSize _laidOutFor;
 	UIEdgeInsets _laidOutInsets;
 	int _selected;
+	bool _moreOpen;
+	bool _moreMenu; // More style: false = row next to the button, true = grid menu in the middle
+	UIView* _morePanel;
+	UIButton* _moreStyleButton;
 	float _opacity;
 	float _look;
 	UIView* _dim;
@@ -279,9 +288,11 @@ struct Track
 		self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 		_mode = xr_touch::ModeHidden;
 		_selected = -1;
+		_moreOpen = false;
 		NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
 		_opacity = [ud objectForKey:kOpacityKey] ? [ud floatForKey:kOpacityKey] : 0.6f;
 		_look = [ud objectForKey:kLookKey] ? [ud floatForKey:kLookKey] : 1.0f;
+		_moreMenu = [ud boolForKey:kMoreMenuKey];
 		for (bool& k : _stickKeys)
 			k = false;
 
@@ -295,6 +306,12 @@ struct Track
 		_grid.strokeColor = [UIColor colorWithWhite:1 alpha:0.12].CGColor;
 		_grid.lineWidth = 0.5;
 		[_dim.layer addSublayer:_grid];
+		_morePanel = [[UIView alloc] initWithFrame:CGRectZero];
+		_morePanel.userInteractionEnabled = NO;
+		_morePanel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+		_morePanel.layer.cornerRadius = 12;
+		_morePanel.hidden = YES;
+		[self addSubview:_morePanel];
 
 		for (const Def& def : MakeDefs())
 		{
@@ -336,15 +353,17 @@ struct Track
 	it.fy = (cy - g.sT) / g.ah;
 	it.d = R10(d.d * u);
 	it.h = d.h > 0 ? R10(d.h * u) : 0;
-	it.hidden = false;
+	it.inMore = false;
 }
 
 - (void)loadLayout
 {
 	NSDictionary* saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:kLayoutKey];
-	for (Item& it : _items)
+	for (size_t i = 0; i < _items.size(); ++i)
 	{
+		Item& it = _items[i];
 		[self applyDefaultTo:it geo:_geo];
+		it.order = int(i);
 		NSArray* a = saved[@(it.def.id)];
 		if ([a isKindOfClass:NSArray.class] && a.count >= 5)
 		{
@@ -352,25 +371,94 @@ struct Track
 			it.fy = [a[1] doubleValue];
 			it.d = std::max(30.0, [a[2] doubleValue]);
 			it.h = [a[3] doubleValue];
-			it.hidden = [a[4] boolValue];
+			it.inMore = [a[4] boolValue] && [self canTuck:it];
+			if (a.count >= 6)
+				it.order = [a[5] intValue];
 		}
 	}
+}
+
+- (BOOL)canTuck:(const Item&)it
+{
+	return it.def.kind != KStick && it.def.kind != KEdit && it.def.kind != KMore && it.def.kind != KBack;
+}
+
+- (int)moreIndex
+{
+	for (size_t i = 0; i < _items.size(); ++i)
+		if (_items[i].def.kind == KMore)
+			return int(i);
+	return -1;
+}
+
+// Items in the More row, in row order.
+- (std::vector<int>)moreList
+{
+	std::vector<int> v;
+	for (size_t i = 0; i < _items.size(); ++i)
+		if (_items[i].inMore)
+			v.push_back(int(i));
+	std::stable_sort(v.begin(), v.end(), [&](int a, int b) { return _items[a].order < _items[b].order; });
+	return v;
+}
+
+// Slot k of the More row: slides out from the More button toward the middle of the screen, wrapping into more lines.
+- (CGRect)moreSlot:(int)k
+{
+	const int mi = [self moreIndex];
+	if (mi < 0)
+		return CGRectZero;
+	const Geo& g = _geo;
+	if (_moreMenu)
+	{
+		// a grid in the middle of the screen
+		const int n = std::max(1, int([self moreList].size()));
+		const int cols = std::min(n, 6), rows = (n + cols - 1) / cols;
+		const CGFloat cell = 60, gap = 10;
+		const CGFloat w = cols * cell + (cols - 1) * gap, h = rows * cell + (rows - 1) * gap;
+		const CGFloat x0 = g.sL + (g.aw - w) / 2, y0 = g.sT + (g.ah - h) / 2;
+		return CGRectMake(x0 + (k % cols) * (cell + gap), y0 + (k / cols) * (cell + gap), cell, cell);
+	}
+	const CGRect m = [self frameFor:_items[mi]];
+	const CGFloat cell = 50, gap = 6;
+	const bool left = CGRectGetMidX(m) > g.W / 2;
+	const CGFloat avail = left ? CGRectGetMinX(m) - g.sL - gap : g.W - g.sR - CGRectGetMaxX(m) - gap;
+	const int per_line = std::max(1, int((avail + gap) / (cell + gap)));
+	const int col = k % per_line, line = k / per_line;
+	const CGFloat x = left ? CGRectGetMinX(m) - gap - (col + 1) * cell - col * gap : CGRectGetMaxX(m) + gap + col * (cell + gap);
+	const CGFloat down = CGRectGetMidY(m) < g.H / 2 ? 1 : -1;
+	const CGFloat y = CGRectGetMidY(m) - cell / 2 + down * line * (cell + gap);
+	return CGRectMake(x, y, cell, cell);
+}
+
+- (void)renumberMore:(std::vector<int>)list
+{
+	for (size_t k = 0; k < list.size(); ++k)
+		_items[list[k]].order = int(k);
 }
 
 - (void)saveLayout
 {
 	NSMutableDictionary* out = [NSMutableDictionary dictionary];
 	for (const Item& it : _items)
-		out[@(it.def.id)] = @[ @(it.fx), @(it.fy), @(it.d), @(it.h), @(it.hidden) ];
+		out[@(it.def.id)] = @[ @(it.fx), @(it.fy), @(it.d), @(it.h), @(it.inMore), @(it.order) ];
 	NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
 	[ud setObject:out forKey:kLayoutKey];
 	[ud setFloat:_opacity forKey:kOpacityKey];
 	[ud setFloat:_look forKey:kLookKey];
+	[ud setBool:_moreMenu forKey:kMoreMenuKey];
 }
 
 // Snapped frame of an item: its top-left corner on the 10 pt grid that starts at the safe area's corner, kept on screen.
 - (CGRect)frameFor:(const Item&)it
 {
+	if (it.inMore && !it.dragging)
+	{
+		const std::vector<int> list = [self moreList];
+		for (size_t k = 0; k < list.size(); ++k)
+			if (&_items[list[k]] == &it)
+				return [self moreSlot:int(k)];
+	}
 	const Geo& g = _geo;
 	const CGFloat w = it.d, h = it.h > 0 ? it.h : it.d;
 	CGFloat l = Snap(g.sL + it.fx * g.aw - w / 2, g.sL);
@@ -429,7 +517,8 @@ struct Track
 	v.frame = f;
 	const CGFloat m = std::min(f.size.width, f.size.height);
 	v.layer.cornerRadius = it.h > 0 ? 8 : m / 2;
-	const bool lit = it.presses > 0 || it.latched || (self.editing && _selected >= 0 && &_items[_selected] == &it);
+	const bool lit = it.presses > 0 || it.latched || (it.def.kind == KMore && _moreOpen) ||
+	                 (self.editing && _selected >= 0 && &_items[_selected] == &it);
 	v.backgroundColor = [UIColor colorWithWhite:1 alpha:lit ? 0.38 : 0.10];
 	v.layer.borderColor = (self.editing && _selected >= 0 && &_items[_selected] == &it) ? [UIColor colorWithRed:0.3 green:0.9 blue:1 alpha:1].CGColor
 	                                                                                       : [UIColor colorWithWhite:1 alpha:0.55].CGColor;
@@ -464,7 +553,11 @@ struct Track
 		return it.def.kind == KBack;
 	if (it.def.kind == KBack)
 		return NO;
-	return !it.hidden;
+	if (it.inMore)
+		return self.editing || _moreOpen;
+	if (it.def.kind == KMore && !self.editing)
+		return ![self moreList].empty();
+	return YES;
 }
 
 - (void)refreshAll
@@ -473,6 +566,18 @@ struct Track
 	{
 		it.view.hidden = ![self itemVisible:it];
 		[self styleItem:it];
+	}
+	// dark backing behind the More row / menu
+	const std::vector<int> list = [self moreList];
+	CGRect r = CGRectNull;
+	for (size_t k = 0; k < list.size(); ++k)
+		r = CGRectUnion(r, [self moreSlot:int(k)]);
+	const bool open = !list.empty() && (self.editing || _moreOpen) && !(self.mode == xr_touch::ModeMenu && !self.editing);
+	_morePanel.hidden = !open;
+	if (open)
+	{
+		_morePanel.frame = CGRectInset(r, -8, -8);
+		[self insertSubview:_morePanel aboveSubview:_dim];
 	}
 }
 
@@ -515,12 +620,14 @@ struct Track
 	UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
 	[b setTitle:title forState:UIControlStateNormal];
 	[b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-	b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+	b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+	b.titleLabel.adjustsFontSizeToFitWidth = YES;
+	b.titleLabel.minimumScaleFactor = 0.7;
 	b.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.92];
 	b.layer.cornerRadius = 8;
 	b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
 	b.layer.borderWidth = 1;
-	b.contentEdgeInsets = UIEdgeInsetsMake(6, 8, 6, 8);
+	b.contentEdgeInsets = UIEdgeInsetsMake(6, 5, 6, 5);
 	[b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
 	return b;
 }
@@ -529,10 +636,12 @@ struct Track
 {
 	NSArray* buttons = @[
 		[self toolButton:@"Size −" action:@selector(sizeDown)], [self toolButton:@"Size +" action:@selector(sizeUp)],
-		[self toolButton:@"Hide" action:@selector(hideSelected)], [self toolButton:@"Show…" action:@selector(showHidden)],
+		[self toolButton:@"To More" action:@selector(tuckSelected)],
+		(_moreStyleButton = [self toolButton:@"More: Row" action:@selector(toggleMoreStyle)]),
 		[self toolButton:@"Fade −" action:@selector(fadeDown)], [self toolButton:@"Fade +" action:@selector(fadeUp)],
 		[self toolButton:@"Look −" action:@selector(lookDown)], [self toolButton:@"Look +" action:@selector(lookUp)],
-		[self toolButton:@"Reset" action:@selector(resetLayout)], [self toolButton:@"Done" action:@selector(endEditing)],
+		[self toolButton:@"Reset btn" action:@selector(resetSelected)], [self toolButton:@"Reset all" action:@selector(resetLayout)],
+		[self toolButton:@"Done" action:@selector(endEditing)],
 	];
 	_toolbar = [[UIStackView alloc] initWithArrangedSubviews:buttons];
 	_toolbar.axis = UILayoutConstraintAxisHorizontal;
@@ -559,10 +668,11 @@ struct Track
 	_dim.hidden = !self.editing;
 	if (!self.editing)
 		return;
+	[_moreStyleButton setTitle:_moreMenu ? @"More: Menu" : @"More: Row" forState:UIControlStateNormal];
 	const CGSize fit = [_toolbar systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
 	const CGFloat w = std::min(fit.width, _geo.aw);
 	_toolbar.frame = CGRectMake(_geo.sL + (_geo.aw - w) / 2, _geo.sT + 4, w, fit.height);
-	NSString* sel = _selected >= 0 ? [NSString stringWithFormat:@"Selected: %s", _items[_selected].def.label] : @"Drag a button to move it, tap to select";
+	NSString* sel = _selected >= 0 ? [NSString stringWithFormat:@"Selected: %s", _items[_selected].def.label] : @"Drag to move · drop on More to tuck away · drag out of the row to bring back";
 	_status.text = [NSString stringWithFormat:@"  %@   ·   Opacity %d%%   ·   Look speed %.2fx  ", sel, int(std::lround(_opacity * 100)), _look];
 	[_status sizeToFit];
 	CGRect sf = _status.frame;
@@ -601,45 +711,35 @@ struct Track
 	[self changed];
 }
 
-- (void)hideSelected
+- (void)tuck:(int)index
 {
-	if (_selected < 0 || _items[_selected].def.kind == KEdit || _items[_selected].def.kind == KStick)
-		return; // the gear and the stick always stay
-	_items[_selected].hidden = true;
-	_selected = -1;
+	if (index < 0 || ![self canTuck:_items[index]] || _items[index].inMore)
+		return; // the stick, the gear and More always stay on screen
+	std::vector<int> list = [self moreList];
+	list.push_back(index);
+	_items[index].inMore = true;
+	[self renumberMore:list];
+}
+
+- (void)toggleMoreStyle
+{
+	_moreMenu = !_moreMenu;
 	[self changed];
 }
 
-- (void)showHidden
+- (void)tuckSelected
 {
-	UIAlertController* ac = [UIAlertController alertControllerWithTitle:@"Hidden buttons" message:nil
-	                                                     preferredStyle:UIAlertControllerStyleActionSheet];
-	int count = 0;
-	for (size_t i = 0; i < _items.size(); ++i)
-	{
-		if (!_items[i].hidden)
-			continue;
-		++count;
-		const int index = int(i);
-		__weak XRTouchOverlay* weak = self;
-		[ac addAction:[UIAlertAction actionWithTitle:@(_items[i].def.label) style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
-			[weak unhide:index];
-		}]];
-	}
-	if (count == 0)
-		ac.message = @"Nothing is hidden.";
-	[ac addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:nil]];
-	ac.popoverPresentationController.sourceView = _toolbar;
-	ac.popoverPresentationController.sourceRect = _toolbar.bounds;
-	[self.window.rootViewController presentViewController:ac animated:YES completion:nil];
+	[self tuck:_selected];
+	[self changed];
 }
 
-- (void)unhide:(int)index
+// Selected button back to its starting spot and size (out of More too).
+- (void)resetSelected
 {
-	if (index < 0 || index >= int(_items.size()))
+	if (_selected < 0)
 		return;
-	_items[index].hidden = false;
-	_selected = index;
+	[self applyDefaultTo:_items[_selected] geo:_geo];
+	[self renumberMore:[self moreList]];
 	[self changed];
 }
 
@@ -664,6 +764,7 @@ struct Track
 {
 	for (Item& it : _items)
 		[self applyDefaultTo:it geo:_geo];
+	_moreOpen = false;
 	_opacity = 0.6f;
 	_look = 1.0f;
 	_selected = -1;
@@ -852,6 +953,11 @@ struct Track
 			}
 			[self setNeedsLayout];
 		}
+		else if (tr.item < 0 && _moreOpen && _moreMenu)
+		{
+			_moreOpen = false; // tapping outside the menu closes it
+			[self setNeedsLayout];
+		}
 		else if (tr.item >= 0)
 		{
 			Item& it = _items[tr.item];
@@ -859,6 +965,11 @@ struct Track
 			{
 				[self beginEditing];
 				return;
+			}
+			if (it.def.kind == KMore)
+			{
+				_moreOpen = !_moreOpen;
+				[self setNeedsLayout];
 			}
 			it.presses++;
 			if (it.def.kind == KStick)
@@ -888,6 +999,8 @@ struct Track
 			if (tr.item < 0)
 				continue;
 			Item& it = _items[tr.item];
+			it.dragging = true;
+			[self bringSubviewToFront:it.view];
 			it.fx = (p.x - tr.grab.x - _geo.sL) / _geo.aw;
 			it.fy = (p.y - tr.grab.y - _geo.sT) / _geo.ah;
 			tr.moved = true;
@@ -927,13 +1040,7 @@ struct Track
 		if (self.editing)
 		{
 			if (tr.moved)
-			{
-				// store the snapped position, so what you see is what is saved
-				const CGRect f = [self frameFor:it];
-				it.fx = (CGRectGetMidX(f) - _geo.sL) / _geo.aw;
-				it.fy = (CGRectGetMidY(f) - _geo.sT) / _geo.ah;
-				[self changed];
-			}
+				[self dropItem:tr.item at:tr.last];
 			continue;
 		}
 		if (it.def.kind == KStick)
@@ -944,7 +1051,69 @@ struct Track
 		it.presses = std::max(0, it.presses - 1);
 		[self unpress:it];
 		[self styleItem:it];
+		if (it.inMore && _moreMenu && _moreOpen)
+		{
+			_moreOpen = false; // the menu closes after use; the row stays open
+			[self setNeedsLayout];
+		}
 	}
+}
+
+// Editor drop: onto More = tuck it away; inside the row = reorder; anywhere else = place it there (out of More if it was in).
+- (void)dropItem:(int)index at:(CGPoint)p
+{
+	Item& it = _items[index];
+	it.dragging = false;
+	std::vector<int> list = [self moreList];
+	const int mi = [self moreIndex];
+	bool in_row = false;
+	int nearest = 0;
+	CGFloat best = 1e9;
+	for (size_t k = 0; k < list.size(); ++k)
+	{
+		const CGRect s = [self moreSlot:int(k)];
+		if (CGRectContainsPoint(CGRectInset(s, -3, -3), p))
+			in_row = true;
+		const CGFloat dx = p.x - CGRectGetMidX(s), dy = p.y - CGRectGetMidY(s);
+		if (dx * dx + dy * dy < best)
+		{
+			best = dx * dx + dy * dy;
+			nearest = int(k);
+		}
+	}
+	const bool on_more = mi >= 0 && mi != index && CGRectContainsPoint(CGRectInset(_items[mi].view.frame, -6, -6), p);
+	if (it.inMore && in_row)
+	{
+		list.erase(std::find(list.begin(), list.end(), index));
+		list.insert(list.begin() + std::min<size_t>(nearest, list.size()), index);
+		[self renumberMore:list];
+	}
+	else if ((on_more || in_row) && [self canTuck:it])
+	{
+		if (!it.inMore)
+		{
+			if (in_row)
+				list.insert(list.begin() + nearest, index);
+			else
+				list.push_back(index);
+			it.inMore = true;
+			[self renumberMore:list];
+		}
+	}
+	else
+	{
+		if (it.inMore)
+		{
+			it.inMore = false;
+			list.erase(std::find(list.begin(), list.end(), index));
+			[self renumberMore:list];
+		}
+		// store the snapped position, so what you see is what is saved
+		const CGRect f = [self frameFor:it];
+		it.fx = (CGRectGetMidX(f) - _geo.sL) / _geo.aw;
+		it.fy = (CGRectGetMidY(f) - _geo.sT) / _geo.ah;
+	}
+	[self changed];
 }
 
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self finishTouches:touches]; }
