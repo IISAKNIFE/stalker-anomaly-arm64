@@ -41,6 +41,10 @@
 
 #include "GameInput/Adapter.h"
 #include "GameInput/SdlPadSource.h"
+#ifdef XR_TOUCH_CONTROLS
+#include "IGame_Level.h"
+#include "xr_touch_controls.h"
+#endif
 
 // Defined in Xr_input.cpp
 extern bool g_exclusive;
@@ -817,6 +821,15 @@ void CInput::MouseUpdate()
 
 void CInput::PadUpdate()
 {
+#ifdef XR_TOUCH_CONTROLS
+    {
+        // On-screen controls: in a level with no controller connected. A dialog with a cursor gets only a Back button.
+        xr_touch::Mode mode = xr_touch::ModeHidden;
+        if (g_pGameLevel && !Device.dwPrecacheFrame && !(sdl->pad_ready && sdl->pad.devices().AnyConnected()))
+            mode = sdl->ui_context ? xr_touch::ModeMenu : xr_touch::ModeGameplay;
+        xr_touch::Update(sdl->Window(), mode);
+    }
+#endif
     if (!sdl->pad_ready)
         return;
 

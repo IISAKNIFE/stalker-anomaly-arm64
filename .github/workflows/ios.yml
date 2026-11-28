@@ -26,8 +26,9 @@ jobs:
           xcodebuild -project build/ios-arm64/AnomalyPort.xcodeproj -list
           xcodebuild -project build/ios-arm64/AnomalyPort.xcodeproj -scheme anomaly \
             -configuration Release -destination 'generic/platform=iOS' \
-            -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO build | tail -n 200
-          test ${PIPESTATUS[0]} -eq 0
+            -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO build > build.log 2>&1 || {
+              grep -n -B2 -A6 "error:" build.log | head -n 300; tail -n 60 build.log; exit 1; }
+          tail -n 30 build.log
 
       - name: Package IPA
         run: |

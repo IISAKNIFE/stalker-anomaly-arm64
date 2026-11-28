@@ -38,3 +38,11 @@ if(NOT TARGET giflib)
 endif()
 
 target_link_libraries(xrEngine PUBLIC giflib gameinput_sdl SDL3::SDL3-static)
+
+# iPhone on-screen touch controls (UIKit overlay that pushes SDL keyboard/mouse events), with an in-game layout editor.
+if(ANOMALY_IOS)
+    target_sources(xrEngine PRIVATE "${xrengine_dir}/xr_touch_controls.mm")
+    set_source_files_properties("${xrengine_dir}/xr_touch_controls.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_compile_definitions(xrEngine PRIVATE XR_TOUCH_CONTROLS)
+    target_link_libraries(xrEngine PUBLIC "-framework UIKit")
+endif()

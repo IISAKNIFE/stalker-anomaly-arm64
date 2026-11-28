@@ -1,0 +1,1006 @@
+// On-screen touch controls for iPhone. See xr_touch_controls.h.
+//
+// Only Apple and SDL headers here (no engine headers): the Win32 shim's BOOL clashes with Objective-C's.
+
+#import <UIKit/UIKit.h>
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "xr_touch_controls.h"
+
+namespace
+{
+// ---------------------------------------------------------------------------------------------------------------
+// What a button does
+// ---------------------------------------------------------------------------------------------------------------
+enum Kind
+{
+	KKey,        // key down while held
+	KLatch,      // tap: key down, tap again: key up (crouch, walk)
+	KMouse,      // mouse button while held; dragging it also looks (fire)
+	KMouseLatch, // tap: mouse button down, tap again: up (aim)
+	KStick,      // movement stick -> W A S D
+	KEdit,       // opens the layout editor
+	KBack,       // Esc, shown only while a menu is up
+};
+
+struct Def
+{
+	const char* id;
+	const char* label;
+	const char* symbol; // SF Symbol; nil image just means a text-only button
+	Kind kind;
+	int code;           // SDL_Scancode, or SDL mouse button for KMouse*
+	char anchor[3];     // "bl", "br", "tl", "tr", "tc", "bc"
+	float x, y, d, h;   // in layout units (see Geo::u); h > 0 = rectangle d x h
+};
+
+std::vector<Def> MakeDefs()
+{
+	std::vector<Def> v;
+	auto add = [&](const char* id, const char* label, const char* sym, Kind k, int code, const char* an, float x, float y, float d,
+	               float h) {
+		Def def{id, label, sym, k, code, {an[0], an[1], 0}, x, y, d, h};
+		v.push_back(def);
+	};
+	// arc of buttons around a centre, angles in degrees, counted from the anchor's edges (same as the layout mockup)
+	auto arc = [&](float cx, float cy, float r, float a0, float step, int i) {
+		const float t = (a0 + step * i) * float(M_PI) / 180.f;
+		return std::pair<float, float>(cx + r * std::cos(t), cy + r * std::sin(t));
+	};
+
+	add("stick", "Move", nullptr, KStick, 0, "bl", 25, 27, 36, 0);
+	add("fire", "Fire", "flame.fill", KMouse, SDL_BUTTON_LEFT, "br", 17, 22, 20, 0);
+
+	struct Ring { const char* id; const char* label; const char* sym; Kind k; int code; };
+	const Ring inner[] = {
+		{"aim", "Aim", "scope", KMouseLatch, SDL_BUTTON_RIGHT},
+		{"jump", "Jump", "arrow.up", KKey, SDL_SCANCODE_SPACE},
+		{"reload", "Reload", "arrow.clockwise", KKey, SDL_SCANCODE_R},
+		{"nade", "Nade", "circle.circle.fill", KKey, SDL_SCANCODE_4},
+	};
+	for (int i = 0; i < 4; ++i)
+	{
+		auto p = arc(17, 22, 25, 0, 30, i);
+		add(inner[i].id, inner[i].label, inner[i].sym, inner[i].k, inner[i].code, "br", p.first, p.second, 12, 0);
+	}
+	const Ring outer[] = {
+		{"crouch", "Crouch", "arrow.down", KLatch, SDL_SCANCODE_LCTRL},
+		{"use", "Use", "hand.raised.fill", KKey, SDL_SCANCODE_F},
+		{"firemode", "Mode", "list.bullet", KKey, SDL_SCANCODE_0},
+	};
+	for (int i = 0; i < 3; ++i)
+	{
+		auto p = arc(17, 22, 44, 8, 24, i);
+		add(outer[i].id, outer[i].label, outer[i].sym, outer[i].k, outer[i].code, "br", p.first, p.second, 11, 0);
+	}
+
+	const Ring left_row[] = {
+		{"walk", "Walk", "tortoise.fill", KLatch, SDL_SCANCODE_X},
+		{"sprint", "Sprint", "hare.fill", KKey, SDL_SCANCODE_LSHIFT},
+		{"leanL", "Lean L", "arrow.uturn.left", KKey, SDL_SCANCODE_Q},
+		{"leanR", "Lean R", "arrow.uturn.right", KKey, SDL_SCANCODE_E},
+		{"func", "GL/Scope", "plus.viewfinder", KKey, SDL_SCANCODE_V},
+	};
+	for (int i = 0; i < 5; ++i)
+		add(left_row[i].id, left_row[i].label, left_row[i].sym, left_row[i].k, left_row[i].code, "bl", 8 + i * 13.f, 55, 11, 0);
+
+	const Ring top_left[] = {
+		{"inv", "Inv", "bag.fill", KKey, SDL_SCANCODE_I},
+		{"pda", "PDA", "map.fill", KKey, SDL_SCANCODE_P},
+		{"qsave", "Q-Save", "square.and.arrow.down", KKey, SDL_SCANCODE_F5},
+	};
+	for (int i = 0; i < 3; ++i)
+		add(top_left[i].id, top_left[i].label, top_left[i].sym, top_left[i].k, top_left[i].code, "tl", 6 + i * 12.5f, 7, 10, 0);
+
+	const Ring top_right[] = {
+		{"menu", "Menu", "line.3.horizontal", KKey, SDL_SCANCODE_ESCAPE},
+		{"edit", "Edit", "gearshape.fill", KEdit, 0},
+		{"nv", "NVG", "eye.fill", KKey, SDL_SCANCODE_N},
+		{"torch", "Light", "flashlight.on.fill", KKey, SDL_SCANCODE_L},
+	};
+	for (int i = 0; i < 4; ++i)
+		add(top_right[i].id, top_right[i].label, top_right[i].sym, top_right[i].k, top_right[i].code, "tr", 6 + i * 12.5f, 7, 10, 0);
+
+	const Ring quick[] = {
+		{"q1", "Quick 1", "cross.case.fill", KKey, SDL_SCANCODE_F1},
+		{"q2", "Quick 2", "bandage.fill", KKey, SDL_SCANCODE_F2},
+		{"q3", "Quick 3", "fork.knife", KKey, SDL_SCANCODE_F3},
+		{"q4", "Quick 4", "pills.fill", KKey, SDL_SCANCODE_F4},
+	};
+	for (int i = 0; i < 4; ++i)
+		add(quick[i].id, quick[i].label, quick[i].sym, quick[i].k, quick[i].code, "tc", -1.5f * 12.5f + i * 12.5f, 19, 10, 0);
+
+	const Ring weapons[] = {
+		{"w1", "Knife", nullptr, KKey, SDL_SCANCODE_1},
+		{"w2", "Pistol", nullptr, KKey, SDL_SCANCODE_2},
+		{"w3", "Rifle", nullptr, KKey, SDL_SCANCODE_3},
+		{"w5", "Binoc", nullptr, KKey, SDL_SCANCODE_5},
+		{"w6", "Bolt", nullptr, KKey, SDL_SCANCODE_6},
+		{"det", "Detector", nullptr, KKey, SDL_SCANCODE_O},
+	};
+	for (int i = 0; i < 6; ++i)
+		add(weapons[i].id, weapons[i].label, weapons[i].sym, weapons[i].k, weapons[i].code, "bc", -2.5f * 11.f + i * 11.f, 6, 9, 7);
+
+	add("back", "Back", "chevron.backward", KBack, SDL_SCANCODE_ESCAPE, "tl", 6, 7, 10, 0);
+	return v;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Events into SDL (thread-safe; CInput reads them like a hardware keyboard and mouse)
+// ---------------------------------------------------------------------------------------------------------------
+SDL_WindowID g_window_id = 0;
+constexpr SDL_MouseID kTouchMouse = 7; // any id that is not SDL_TOUCH_MOUSEID / SDL_PEN_MOUSEID: CInput ignores those in the world
+int g_key_count[SDL_SCANCODE_COUNT] = {};
+int g_mouse_count[8] = {};
+
+void PushKey(int sc, bool down)
+{
+	if (sc <= 0 || sc >= SDL_SCANCODE_COUNT)
+		return;
+	int& n = g_key_count[sc];
+	const bool was = n > 0;
+	n = std::max(0, n + (down ? 1 : -1));
+	if (was == (n > 0))
+		return;
+	SDL_Event e;
+	SDL_zero(e);
+	e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+	e.key.timestamp = SDL_GetTicksNS();
+	e.key.windowID = g_window_id;
+	e.key.scancode = SDL_Scancode(sc);
+	e.key.key = SDL_GetKeyFromScancode(SDL_Scancode(sc), SDL_KMOD_NONE, false);
+	e.key.down = down;
+	e.key.repeat = false;
+	SDL_PushEvent(&e);
+}
+
+void PushMouse(int button, bool down)
+{
+	if (button <= 0 || button >= 8)
+		return;
+	int& n = g_mouse_count[button];
+	const bool was = n > 0;
+	n = std::max(0, n + (down ? 1 : -1));
+	if (was == (n > 0))
+		return;
+	SDL_Event e;
+	SDL_zero(e);
+	e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+	e.button.timestamp = SDL_GetTicksNS();
+	e.button.windowID = g_window_id;
+	e.button.which = kTouchMouse;
+	e.button.button = Uint8(button);
+	e.button.down = down;
+	e.button.clicks = 1;
+	SDL_PushEvent(&e);
+}
+
+void PushLook(float dx, float dy)
+{
+	if (dx == 0.f && dy == 0.f)
+		return;
+	SDL_Event e;
+	SDL_zero(e);
+	e.type = SDL_EVENT_MOUSE_MOTION;
+	e.motion.timestamp = SDL_GetTicksNS();
+	e.motion.windowID = g_window_id;
+	e.motion.which = kTouchMouse;
+	e.motion.xrel = dx;
+	e.motion.yrel = dy;
+	SDL_PushEvent(&e);
+}
+
+void ReleaseEverything()
+{
+	for (int sc = 0; sc < SDL_SCANCODE_COUNT; ++sc)
+		while (g_key_count[sc] > 0)
+			PushKey(sc, false);
+	for (int b = 0; b < 8; ++b)
+		while (g_mouse_count[b] > 0)
+			PushMouse(b, false);
+}
+
+constexpr CGFloat kGrid = 10.f;
+constexpr float kLookCountsPerPoint = 4.f; // at look speed 1.0
+NSString* const kLayoutKey = @"anomaly.touch.layout.v1";
+NSString* const kOpacityKey = @"anomaly.touch.opacity";
+NSString* const kLookKey = @"anomaly.touch.look";
+
+struct Geo
+{
+	CGFloat W = 0, H = 0, sT = 0, sR = 0, sB = 0, sL = 0, aw = 1, ah = 1, u = 1;
+};
+
+CGFloat R10(CGFloat v) { return std::max<CGFloat>(30.f, std::round(v / kGrid) * kGrid); }
+CGFloat Snap(CGFloat v, CGFloat origin) { return origin + std::round((v - origin) / kGrid) * kGrid; }
+
+struct Item
+{
+	Def def;
+	CGFloat fx = .5f, fy = .5f; // centre, as a fraction of the safe area
+	CGFloat d = 40, h = 0;      // size in points; h > 0 = rectangle
+	bool hidden = false;
+	bool latched = false;
+	UIView* view = nil;
+	UIImageView* icon = nil;
+	UILabel* label = nil;
+	UIView* knob = nil; // stick only
+	int presses = 0;    // touches holding it
+};
+
+struct Track
+{
+	int item = -1; // index into items, -1 = look area
+	CGPoint last = CGPointZero;
+	CGPoint grab = CGPointZero; // editor: finger offset from the item's centre
+	bool moved = false;
+};
+} // namespace
+
+// ---------------------------------------------------------------------------------------------------------------
+// The overlay
+// ---------------------------------------------------------------------------------------------------------------
+@interface XRTouchOverlay : UIView
+@property(nonatomic) int mode;
+@property(nonatomic) BOOL editing;
+- (void)rebuild;
+- (void)releaseAll;
+@end
+
+@implementation XRTouchOverlay
+{
+	std::vector<Item> _items;
+	std::unordered_map<void*, Track> _tracks;
+	Geo _geo;
+	CGSize _laidOutFor;
+	UIEdgeInsets _laidOutInsets;
+	int _selected;
+	float _opacity;
+	float _look;
+	UIView* _dim;
+	CAShapeLayer* _grid;
+	UIStackView* _toolbar;
+	UILabel* _status;
+	bool _stickKeys[4]; // W S A D
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+	if ((self = [super initWithFrame:frame]))
+	{
+		self.multipleTouchEnabled = YES;
+		self.backgroundColor = UIColor.clearColor;
+		self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+		_mode = xr_touch::ModeHidden;
+		_selected = -1;
+		NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+		_opacity = [ud objectForKey:kOpacityKey] ? [ud floatForKey:kOpacityKey] : 0.6f;
+		_look = [ud objectForKey:kLookKey] ? [ud floatForKey:kLookKey] : 1.0f;
+		for (bool& k : _stickKeys)
+			k = false;
+
+		_dim = [[UIView alloc] initWithFrame:self.bounds];
+		_dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+		_dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+		_dim.userInteractionEnabled = NO;
+		_dim.hidden = YES;
+		[self addSubview:_dim];
+		_grid = [CAShapeLayer layer];
+		_grid.strokeColor = [UIColor colorWithWhite:1 alpha:0.12].CGColor;
+		_grid.lineWidth = 0.5;
+		[_dim.layer addSublayer:_grid];
+
+		for (const Def& def : MakeDefs())
+		{
+			Item it;
+			it.def = def;
+			_items.push_back(it);
+		}
+		[self makeItemViews];
+		[self makeToolbar];
+		self.hidden = YES;
+	}
+	return self;
+}
+
+// ---- geometry ----
+- (Geo)currentGeo
+{
+	Geo g;
+	g.W = self.bounds.size.width;
+	g.H = self.bounds.size.height;
+	UIEdgeInsets in = self.safeAreaInsets;
+	g.sT = in.top;
+	g.sR = in.right;
+	g.sB = in.bottom;
+	g.sL = in.left;
+	g.aw = std::max<CGFloat>(1, g.W - g.sL - g.sR);
+	g.ah = std::max<CGFloat>(1, g.H - g.sT - g.sB);
+	g.u = std::min(g.ah / 95.f, g.aw / 190.f);
+	return g;
+}
+
+- (void)applyDefaultTo:(Item&)it geo:(const Geo&)g
+{
+	const Def& d = it.def;
+	const CGFloat u = g.u;
+	const CGFloat cx = d.anchor[1] == 'l' ? g.sL + d.x * u : d.anchor[1] == 'r' ? g.W - g.sR - d.x * u : g.W / 2 + d.x * u;
+	const CGFloat cy = d.anchor[0] == 't' ? g.sT + d.y * u : g.H - g.sB - d.y * u;
+	it.fx = (cx - g.sL) / g.aw;
+	it.fy = (cy - g.sT) / g.ah;
+	it.d = R10(d.d * u);
+	it.h = d.h > 0 ? R10(d.h * u) : 0;
+	it.hidden = false;
+}
+
+- (void)loadLayout
+{
+	NSDictionary* saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:kLayoutKey];
+	for (Item& it : _items)
+	{
+		[self applyDefaultTo:it geo:_geo];
+		NSArray* a = saved[@(it.def.id)];
+		if ([a isKindOfClass:NSArray.class] && a.count >= 5)
+		{
+			it.fx = [a[0] doubleValue];
+			it.fy = [a[1] doubleValue];
+			it.d = std::max(30.0, [a[2] doubleValue]);
+			it.h = [a[3] doubleValue];
+			it.hidden = [a[4] boolValue];
+		}
+	}
+}
+
+- (void)saveLayout
+{
+	NSMutableDictionary* out = [NSMutableDictionary dictionary];
+	for (const Item& it : _items)
+		out[@(it.def.id)] = @[ @(it.fx), @(it.fy), @(it.d), @(it.h), @(it.hidden) ];
+	NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+	[ud setObject:out forKey:kLayoutKey];
+	[ud setFloat:_opacity forKey:kOpacityKey];
+	[ud setFloat:_look forKey:kLookKey];
+}
+
+// Snapped frame of an item: its top-left corner on the 10 pt grid that starts at the safe area's corner, kept on screen.
+- (CGRect)frameFor:(const Item&)it
+{
+	const Geo& g = _geo;
+	const CGFloat w = it.d, h = it.h > 0 ? it.h : it.d;
+	CGFloat l = Snap(g.sL + it.fx * g.aw - w / 2, g.sL);
+	CGFloat t = Snap(g.sT + it.fy * g.ah - h / 2, g.sT);
+	l = std::max(g.sL, std::min(g.W - g.sR - w, l));
+	t = std::max(g.sT, std::min(g.H - g.sB - h, t));
+	return CGRectMake(l, t, w, h);
+}
+
+// ---- views ----
+- (void)makeItemViews
+{
+	for (Item& it : _items)
+	{
+		UIView* v = [[UIView alloc] initWithFrame:CGRectZero];
+		v.userInteractionEnabled = NO;
+		v.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.55].CGColor;
+		v.layer.borderWidth = 1.5;
+		if (it.def.symbol)
+		{
+			UIImage* img = [UIImage systemImageNamed:@(it.def.symbol)];
+			if (img)
+			{
+				it.icon = [[UIImageView alloc] initWithImage:[img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+				it.icon.tintColor = UIColor.whiteColor;
+				it.icon.contentMode = UIViewContentModeScaleAspectFit;
+				[v addSubview:it.icon];
+			}
+		}
+		it.label = [[UILabel alloc] initWithFrame:CGRectZero];
+		it.label.text = @(it.def.label);
+		it.label.textColor = UIColor.whiteColor;
+		it.label.textAlignment = NSTextAlignmentCenter;
+		it.label.adjustsFontSizeToFitWidth = YES;
+		it.label.minimumScaleFactor = 0.5;
+		[v addSubview:it.label];
+		if (it.def.kind == KStick)
+		{
+			it.knob = [[UIView alloc] initWithFrame:CGRectZero];
+			it.knob.userInteractionEnabled = NO;
+			it.knob.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+			it.knob.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.7].CGColor;
+			it.knob.layer.borderWidth = 1.5;
+			[v addSubview:it.knob];
+			it.label.hidden = YES;
+		}
+		it.view = v;
+		[self addSubview:v];
+	}
+}
+
+- (void)styleItem:(Item&)it
+{
+	UIView* v = it.view;
+	const CGRect f = [self frameFor:it];
+	v.frame = f;
+	const CGFloat m = std::min(f.size.width, f.size.height);
+	v.layer.cornerRadius = it.h > 0 ? 8 : m / 2;
+	const bool lit = it.presses > 0 || it.latched || (self.editing && _selected >= 0 && &_items[_selected] == &it);
+	v.backgroundColor = [UIColor colorWithWhite:1 alpha:lit ? 0.38 : 0.10];
+	v.layer.borderColor = (self.editing && _selected >= 0 && &_items[_selected] == &it) ? [UIColor colorWithRed:0.3 green:0.9 blue:1 alpha:1].CGColor
+	                                                                                       : [UIColor colorWithWhite:1 alpha:0.55].CGColor;
+	const bool show_label = !it.icon || m >= 54 || it.h > 0;
+	if (it.icon)
+	{
+		const CGFloat s = m * (show_label ? 0.40 : 0.52);
+		it.icon.frame = CGRectMake((f.size.width - s) / 2, show_label ? f.size.height * 0.16 : (f.size.height - s) / 2, s, s);
+	}
+	if (it.def.kind != KStick)
+	{
+		it.label.hidden = !show_label;
+		const CGFloat fs = std::max<CGFloat>(8, m * (it.icon ? 0.17 : 0.30));
+		it.label.font = [UIFont systemFontOfSize:fs weight:UIFontWeightSemibold];
+		if (it.icon)
+			it.label.frame = CGRectMake(2, f.size.height * 0.62, f.size.width - 4, fs * 1.3);
+		else
+			it.label.frame = CGRectMake(3, 0, f.size.width - 6, f.size.height);
+	}
+	if (it.knob && it.presses == 0)
+	{
+		const CGFloat k = f.size.width * 0.42;
+		it.knob.frame = CGRectMake((f.size.width - k) / 2, (f.size.height - k) / 2, k, k);
+		it.knob.layer.cornerRadius = k / 2;
+	}
+	v.alpha = self.editing ? std::max(_opacity, 0.85f) : _opacity;
+}
+
+- (BOOL)itemVisible:(const Item&)it
+{
+	if (self.mode == xr_touch::ModeMenu && !self.editing)
+		return it.def.kind == KBack;
+	if (it.def.kind == KBack)
+		return NO;
+	return !it.hidden;
+}
+
+- (void)refreshAll
+{
+	for (Item& it : _items)
+	{
+		it.view.hidden = ![self itemVisible:it];
+		[self styleItem:it];
+	}
+}
+
+- (void)layoutSubviews
+{
+	[super layoutSubviews];
+	const UIEdgeInsets in = self.safeAreaInsets;
+	if (!CGSizeEqualToSize(_laidOutFor, self.bounds.size) || !UIEdgeInsetsEqualToEdgeInsets(_laidOutInsets, in))
+	{
+		_laidOutFor = self.bounds.size;
+		_laidOutInsets = in;
+		_geo = [self currentGeo];
+		[self loadLayout];
+		[self drawGrid];
+	}
+	[self refreshAll];
+	[self layoutToolbar];
+}
+
+- (void)drawGrid
+{
+	_grid.frame = self.bounds;
+	UIBezierPath* p = [UIBezierPath bezierPath];
+	for (CGFloat x = _geo.sL; x <= _geo.W - _geo.sR + 0.5; x += kGrid)
+	{
+		[p moveToPoint:CGPointMake(x, _geo.sT)];
+		[p addLineToPoint:CGPointMake(x, _geo.H - _geo.sB)];
+	}
+	for (CGFloat y = _geo.sT; y <= _geo.H - _geo.sB + 0.5; y += kGrid)
+	{
+		[p moveToPoint:CGPointMake(_geo.sL, y)];
+		[p addLineToPoint:CGPointMake(_geo.W - _geo.sR, y)];
+	}
+	_grid.path = p.CGPath;
+}
+
+// ---- editor toolbar ----
+- (UIButton*)toolButton:(NSString*)title action:(SEL)action
+{
+	UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+	[b setTitle:title forState:UIControlStateNormal];
+	[b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+	b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+	b.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.92];
+	b.layer.cornerRadius = 8;
+	b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+	b.layer.borderWidth = 1;
+	b.contentEdgeInsets = UIEdgeInsetsMake(6, 8, 6, 8);
+	[b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+	return b;
+}
+
+- (void)makeToolbar
+{
+	NSArray* buttons = @[
+		[self toolButton:@"Size −" action:@selector(sizeDown)], [self toolButton:@"Size +" action:@selector(sizeUp)],
+		[self toolButton:@"Hide" action:@selector(hideSelected)], [self toolButton:@"Show…" action:@selector(showHidden)],
+		[self toolButton:@"Fade −" action:@selector(fadeDown)], [self toolButton:@"Fade +" action:@selector(fadeUp)],
+		[self toolButton:@"Look −" action:@selector(lookDown)], [self toolButton:@"Look +" action:@selector(lookUp)],
+		[self toolButton:@"Reset" action:@selector(resetLayout)], [self toolButton:@"Done" action:@selector(endEditing)],
+	];
+	_toolbar = [[UIStackView alloc] initWithArrangedSubviews:buttons];
+	_toolbar.axis = UILayoutConstraintAxisHorizontal;
+	_toolbar.spacing = 5;
+	_toolbar.distribution = UIStackViewDistributionFillProportionally;
+	_toolbar.hidden = YES;
+	[self addSubview:_toolbar];
+
+	_status = [[UILabel alloc] initWithFrame:CGRectZero];
+	_status.textColor = UIColor.whiteColor;
+	_status.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+	_status.textAlignment = NSTextAlignmentCenter;
+	_status.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+	_status.layer.cornerRadius = 6;
+	_status.clipsToBounds = YES;
+	_status.hidden = YES;
+	[self addSubview:_status];
+}
+
+- (void)layoutToolbar
+{
+	_toolbar.hidden = !self.editing;
+	_status.hidden = !self.editing;
+	_dim.hidden = !self.editing;
+	if (!self.editing)
+		return;
+	const CGSize fit = [_toolbar systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+	const CGFloat w = std::min(fit.width, _geo.aw);
+	_toolbar.frame = CGRectMake(_geo.sL + (_geo.aw - w) / 2, _geo.sT + 4, w, fit.height);
+	NSString* sel = _selected >= 0 ? [NSString stringWithFormat:@"Selected: %s", _items[_selected].def.label] : @"Drag a button to move it, tap to select";
+	_status.text = [NSString stringWithFormat:@"  %@   ·   Opacity %d%%   ·   Look speed %.2fx  ", sel, int(std::lround(_opacity * 100)), _look];
+	[_status sizeToFit];
+	CGRect sf = _status.frame;
+	sf.size.height += 6;
+	sf.origin = CGPointMake(_geo.sL + (_geo.aw - sf.size.width) / 2, CGRectGetMaxY(_toolbar.frame) + 6);
+	_status.frame = sf;
+	[self bringSubviewToFront:_toolbar];
+	[self bringSubviewToFront:_status];
+}
+
+- (void)changed
+{
+	[self saveLayout];
+	[self setNeedsLayout];
+}
+
+- (void)sizeDown
+{
+	if (_selected < 0)
+		return;
+	Item& it = _items[_selected];
+	if (it.h > 0)
+		it.h = std::max<CGFloat>(30, it.h - kGrid);
+	it.d = std::max<CGFloat>(30, it.d - kGrid);
+	[self changed];
+}
+
+- (void)sizeUp
+{
+	if (_selected < 0)
+		return;
+	Item& it = _items[_selected];
+	if (it.h > 0)
+		it.h = std::min<CGFloat>(200, it.h + kGrid);
+	it.d = std::min<CGFloat>(it.def.kind == KStick ? 300 : 200, it.d + kGrid);
+	[self changed];
+}
+
+- (void)hideSelected
+{
+	if (_selected < 0 || _items[_selected].def.kind == KEdit || _items[_selected].def.kind == KStick)
+		return; // the gear and the stick always stay
+	_items[_selected].hidden = true;
+	_selected = -1;
+	[self changed];
+}
+
+- (void)showHidden
+{
+	UIAlertController* ac = [UIAlertController alertControllerWithTitle:@"Hidden buttons" message:nil
+	                                                     preferredStyle:UIAlertControllerStyleActionSheet];
+	int count = 0;
+	for (size_t i = 0; i < _items.size(); ++i)
+	{
+		if (!_items[i].hidden)
+			continue;
+		++count;
+		const int index = int(i);
+		__weak XRTouchOverlay* weak = self;
+		[ac addAction:[UIAlertAction actionWithTitle:@(_items[i].def.label) style:UIAlertActionStyleDefault handler:^(UIAlertAction*) {
+			[weak unhide:index];
+		}]];
+	}
+	if (count == 0)
+		ac.message = @"Nothing is hidden.";
+	[ac addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:nil]];
+	ac.popoverPresentationController.sourceView = _toolbar;
+	ac.popoverPresentationController.sourceRect = _toolbar.bounds;
+	[self.window.rootViewController presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)unhide:(int)index
+{
+	if (index < 0 || index >= int(_items.size()))
+		return;
+	_items[index].hidden = false;
+	_selected = index;
+	[self changed];
+}
+
+- (void)fadeDown { _opacity = std::max(0.1f, _opacity - 0.1f); [self changed]; }
+- (void)fadeUp { _opacity = std::min(1.0f, _opacity + 0.1f); [self changed]; }
+- (void)lookDown { _look = std::max(0.25f, _look - 0.25f); [self changed]; }
+- (void)lookUp { _look = std::min(5.0f, _look + 0.25f); [self changed]; }
+
+- (void)resetLayout
+{
+	UIAlertController* ac = [UIAlertController alertControllerWithTitle:@"Reset layout?" message:@"All buttons go back to where they started."
+	                                                     preferredStyle:UIAlertControllerStyleAlert];
+	__weak XRTouchOverlay* weak = self;
+	[ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:@"Reset" style:UIAlertActionStyleDestructive handler:^(UIAlertAction*) {
+		[weak doReset];
+	}]];
+	[self.window.rootViewController presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)doReset
+{
+	for (Item& it : _items)
+		[self applyDefaultTo:it geo:_geo];
+	_opacity = 0.6f;
+	_look = 1.0f;
+	_selected = -1;
+	[self changed];
+}
+
+- (void)beginEditing
+{
+	if (self.editing)
+		return;
+	[self releaseAll];
+	self.editing = YES;
+	_selected = -1;
+	PushKey(SDL_SCANCODE_PAUSE, true); // pause the game while editing
+	PushKey(SDL_SCANCODE_PAUSE, false);
+	[self setNeedsLayout];
+}
+
+- (void)endEditing
+{
+	if (!self.editing)
+		return;
+	self.editing = NO;
+	_selected = -1;
+	_tracks.clear();
+	[self saveLayout];
+	PushKey(SDL_SCANCODE_PAUSE, true); // unpause
+	PushKey(SDL_SCANCODE_PAUSE, false);
+	[self setNeedsLayout];
+}
+
+// ---- mode ----
+- (void)setMode:(int)mode
+{
+	if (mode == _mode)
+		return;
+	if (self.editing && mode != xr_touch::ModeGameplay)
+	{
+		self.editing = NO;
+		_selected = -1;
+		[self saveLayout];
+	}
+	_mode = mode;
+	[self releaseAll];
+	self.hidden = mode == xr_touch::ModeHidden;
+	[self setNeedsLayout];
+}
+
+- (void)releaseAll
+{
+	for (Item& it : _items)
+	{
+		it.presses = 0;
+		it.latched = false;
+	}
+	for (bool& k : _stickKeys)
+		k = false;
+	_tracks.clear();
+	ReleaseEverything();
+	[self setNeedsLayout];
+}
+
+// ---- touches ----
+- (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event
+{
+	if (self.hidden || self.mode == xr_touch::ModeHidden)
+		return nil;
+	UIView* v = [super hitTest:point withEvent:event];
+	if (self.mode == xr_touch::ModeMenu && !self.editing)
+	{
+		// only the Back button belongs to us; everything else goes to the game's own touch handling
+		return [self itemAt:point] >= 0 ? self : nil;
+	}
+	return v;
+}
+
+- (int)itemAt:(CGPoint)p
+{
+	int best = -1;
+	CGFloat best_dist = 1e9;
+	for (size_t i = 0; i < _items.size(); ++i)
+	{
+		const Item& it = _items[i];
+		if (it.view.hidden)
+			continue;
+		const CGRect f = it.view.frame;
+		const CGFloat slop = it.def.kind == KStick ? f.size.width * 0.35 : 6;
+		if (!CGRectContainsPoint(CGRectInset(f, -slop, -slop), p))
+			continue;
+		const CGFloat dx = p.x - CGRectGetMidX(f), dy = p.y - CGRectGetMidY(f);
+		const CGFloat dist = dx * dx + dy * dy;
+		if (dist < best_dist)
+		{
+			best_dist = dist;
+			best = int(i);
+		}
+	}
+	return best;
+}
+
+- (void)updateStick:(Item&)it at:(CGPoint)p
+{
+	const CGRect f = it.view.frame;
+	const CGFloat r = f.size.width / 2;
+	CGFloat vx = (p.x - CGRectGetMidX(f)) / r, vy = (p.y - CGRectGetMidY(f)) / r;
+	const CGFloat len = std::sqrt(vx * vx + vy * vy);
+	if (len > 1)
+	{
+		vx /= len;
+		vy /= len;
+	}
+	const CGFloat k = f.size.width * 0.42;
+	it.knob.frame = CGRectMake(r + vx * r - k / 2, r + vy * r - k / 2, k, k);
+	it.knob.layer.cornerRadius = k / 2;
+	const CGFloat on = 0.32;
+	const bool want[4] = {vy < -on, vy > on, vx < -on, vx > on};
+	const int keys[4] = {SDL_SCANCODE_W, SDL_SCANCODE_S, SDL_SCANCODE_A, SDL_SCANCODE_D};
+	for (int i = 0; i < 4; ++i)
+	{
+		if (want[i] != _stickKeys[i])
+		{
+			_stickKeys[i] = want[i];
+			PushKey(keys[i], want[i]);
+		}
+	}
+}
+
+- (void)releaseStick:(Item&)it
+{
+	const int keys[4] = {SDL_SCANCODE_W, SDL_SCANCODE_S, SDL_SCANCODE_A, SDL_SCANCODE_D};
+	for (int i = 0; i < 4; ++i)
+	{
+		if (_stickKeys[i])
+			PushKey(keys[i], false);
+		_stickKeys[i] = false;
+	}
+	it.presses = 0;
+	[self styleItem:it];
+}
+
+- (void)press:(Item&)it
+{
+	switch (it.def.kind)
+	{
+	case KKey:
+	case KBack: PushKey(it.def.code, true); break;
+	case KMouse: PushMouse(it.def.code, true); break;
+	case KLatch:
+		it.latched = !it.latched;
+		PushKey(it.def.code, it.latched);
+		break;
+	case KMouseLatch:
+		it.latched = !it.latched;
+		PushMouse(it.def.code, it.latched);
+		break;
+	default: break;
+	}
+}
+
+- (void)unpress:(Item&)it
+{
+	switch (it.def.kind)
+	{
+	case KKey:
+	case KBack: PushKey(it.def.code, false); break;
+	case KMouse: PushMouse(it.def.code, false); break;
+	default: break;
+	}
+}
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event
+{
+	for (UITouch* t in touches)
+	{
+		const CGPoint p = [t locationInView:self];
+		Track tr;
+		tr.last = p;
+		tr.item = [self itemAt:p];
+		if (self.editing)
+		{
+			_selected = tr.item;
+			if (tr.item >= 0)
+			{
+				const CGRect f = _items[tr.item].view.frame;
+				tr.grab = CGPointMake(p.x - CGRectGetMidX(f), p.y - CGRectGetMidY(f));
+			}
+			[self setNeedsLayout];
+		}
+		else if (tr.item >= 0)
+		{
+			Item& it = _items[tr.item];
+			if (it.def.kind == KEdit)
+			{
+				[self beginEditing];
+				return;
+			}
+			it.presses++;
+			if (it.def.kind == KStick)
+				[self updateStick:it at:p];
+			else
+				[self press:it];
+			[self styleItem:it];
+		}
+		_tracks[(__bridge void*)t] = tr;
+	}
+}
+
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event
+{
+	float look_x = 0, look_y = 0;
+	for (UITouch* t in touches)
+	{
+		auto found = _tracks.find((__bridge void*)t);
+		if (found == _tracks.end())
+			continue;
+		Track& tr = found->second;
+		const CGPoint p = [t locationInView:self];
+		const CGFloat dx = p.x - tr.last.x, dy = p.y - tr.last.y;
+		tr.last = p;
+		if (self.editing)
+		{
+			if (tr.item < 0)
+				continue;
+			Item& it = _items[tr.item];
+			it.fx = (p.x - tr.grab.x - _geo.sL) / _geo.aw;
+			it.fy = (p.y - tr.grab.y - _geo.sT) / _geo.ah;
+			tr.moved = true;
+			[self styleItem:it];
+			continue;
+		}
+		if (tr.item >= 0)
+		{
+			Item& it = _items[tr.item];
+			if (it.def.kind == KStick)
+			{
+				[self updateStick:it at:p];
+				continue;
+			}
+			if (it.def.kind != KMouse)
+				continue; // only the fire button doubles as a look pad
+		}
+		look_x += float(dx);
+		look_y += float(dy);
+	}
+	const float k = kLookCountsPerPoint * _look;
+	PushLook(look_x * k, look_y * k);
+}
+
+- (void)finishTouches:(NSSet<UITouch*>*)touches
+{
+	for (UITouch* t in touches)
+	{
+		auto found = _tracks.find((__bridge void*)t);
+		if (found == _tracks.end())
+			continue;
+		const Track tr = found->second;
+		_tracks.erase(found);
+		if (tr.item < 0)
+			continue;
+		Item& it = _items[tr.item];
+		if (self.editing)
+		{
+			if (tr.moved)
+			{
+				// store the snapped position, so what you see is what is saved
+				const CGRect f = [self frameFor:it];
+				it.fx = (CGRectGetMidX(f) - _geo.sL) / _geo.aw;
+				it.fy = (CGRectGetMidY(f) - _geo.sT) / _geo.ah;
+				[self changed];
+			}
+			continue;
+		}
+		if (it.def.kind == KStick)
+		{
+			[self releaseStick:it];
+			continue;
+		}
+		it.presses = std::max(0, it.presses - 1);
+		[self unpress:it];
+		[self styleItem:it];
+	}
+}
+
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self finishTouches:touches]; }
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event { [self finishTouches:touches]; }
+@end
+
+// ---------------------------------------------------------------------------------------------------------------
+// Engine entry point
+// ---------------------------------------------------------------------------------------------------------------
+namespace
+{
+XRTouchOverlay* g_overlay = nil;
+bool g_disabled = false;
+id g_resign_observer = nil;
+
+void Install(SDL_Window* window)
+{
+	SDL_PropertiesID props = SDL_GetWindowProperties(window);
+	UIWindow* ui_window = (__bridge UIWindow*)SDL_GetPointerProperty(props, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr);
+	UIView* host = ui_window.rootViewController.view;
+	if (!host)
+		return;
+	g_window_id = SDL_GetWindowID(window);
+	g_overlay = [[XRTouchOverlay alloc] initWithFrame:host.bounds];
+	[host addSubview:g_overlay];
+	g_resign_observer = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification
+	                                                                    object:nil
+	                                                                     queue:NSOperationQueue.mainQueue
+	                                                                usingBlock:^(NSNotification*) {
+		                                                                [g_overlay releaseAll];
+	                                                                }];
+	SDL_Log("touch controls: overlay installed (%.0fx%.0f)", host.bounds.size.width, host.bounds.size.height);
+}
+} // namespace
+
+void xr_touch::Update(SDL_Window* window, Mode mode)
+{
+	if (g_disabled || !window)
+		return;
+	if (![NSThread isMainThread])
+	{
+		g_disabled = true; // UIKit is main-thread only; never seen on iOS, where SDL runs the game on the main thread
+		SDL_Log("touch controls: not on the main thread, disabled");
+		return;
+	}
+	if (!g_overlay)
+	{
+		if (mode == ModeHidden)
+			return;
+		Install(window);
+		if (!g_overlay)
+			return;
+	}
+	UIView* host = g_overlay.superview;
+	if (host && host.subviews.lastObject != g_overlay)
+		[host bringSubviewToFront:g_overlay]; // SDL may add its Metal view after us
+	g_window_id = SDL_GetWindowID(window);
+	g_overlay.mode = int(mode);
+}
