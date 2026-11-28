@@ -128,7 +128,7 @@ function(anomaly_configure_app target)
 
     if(ANOMALY_IOS)
         set_target_properties(${target} PROPERTIES
-            XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "2"
+            XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
             XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"
             XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${ANOMALY_IOS_TEAM_ID}"
             XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "Apple Development"

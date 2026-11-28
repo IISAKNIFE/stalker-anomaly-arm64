@@ -1,0 +1,43 @@
+name: iOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "iphone" ]
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Submodules
+        run: git submodule update --init --depth 1 external/SDL external/openal-soft external/LuaJIT external/ogg external/vorbis external/theora external/SPIRV-Cross external/vkd3d external/sse2neon
+
+      - name: Tools
+        run: brew install ninja || true
+
+      - name: Configure
+        run: cmake --preset ios-arm64 -DANOMALY_IOS_LUAJIT_JIT=ON
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild -project build/ios-arm64/AnomalyPort.xcodeproj -scheme anomaly \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO build | tail -n 200
+          test ${PIPESTATUS[0]} -eq 0
+
+      - name: Package IPA
+        run: |
+          app=$(find build -path '*Release-iphoneos/anomaly.app' -type d | head -n 1)
+          echo "app: $app"
+          mkdir -p ipa/Payload
+          cp -R "$app" ipa/Payload/
+          (cd ipa && zip -qry ../Anomaly-unsigned.ipa Payload)
+          ls -lh Anomaly-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Anomaly-unsigned-ipa
+          path: Anomaly-unsigned.ipa
