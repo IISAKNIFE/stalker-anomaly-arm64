@@ -19,10 +19,11 @@ jobs:
         run: brew install ninja || true
 
       - name: Configure
-        run: cmake --preset ios-arm64 -DANOMALY_IOS_LUAJIT_JIT=ON -DCMAKE_XCODE_GENERATE_SCHEME=ON
+        run: cmake --preset ios-arm64 -DANOMALY_BUILD_ALL_MODULES=ON -DANOMALY_IOS_LUAJIT_JIT=ON -DCMAKE_XCODE_GENERATE_SCHEME=ON
 
       - name: Build (unsigned)
         run: |
+          xcodebuild -project build/ios-arm64/AnomalyPort.xcodeproj -list
           xcodebuild -project build/ios-arm64/AnomalyPort.xcodeproj -scheme anomaly \
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO build | tail -n 200
