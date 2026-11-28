@@ -13,7 +13,15 @@ struct ModsView: View {
     var body: some View {
         ScrollViewReader { scroller in
             List {
+                #if os(iOS)
+                GameSettingsSection()
+                #endif
                 Section {
+                    if model.mods.isEmpty {
+                        Text("No mods yet. Mods are kept apart from the game files: nothing is overwritten, and switching one off puts everything back.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                     ForEach(Array(model.mods.enumerated()), id: \.element.id) { index, mod in
                         ModRow(mod: mod, index: index, count: model.mods.count)
                     }
@@ -34,17 +42,6 @@ struct ModsView: View {
             #if os(iOS)
             .environment(\.editMode, $editMode)
             #endif
-            .overlay {
-                if model.mods.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Mods", systemImage: "shippingbox")
-                    } description: {
-                        Text("Mods are kept apart from the game files: nothing is overwritten, and switching one off puts everything back.")
-                    }
-                    .allowsHitTesting(false)
-                    .padding(.bottom, 80)
-                }
-            }
             .onChange(of: focus.focusedID) { _, id in
                 guard let id else { return }
                 withAnimation { scroller.scrollTo(id, anchor: .center) }
@@ -109,3 +106,38 @@ struct ModRow: View {
         }
     }
 }
+
+#if os(iOS)
+/// Settings of the app itself rather than mods: the touch controls add-on (Frameworks/libxrtouch.dylib, loaded by the engine in
+/// xr_touch_loader.cpp), the render scale (applied by the engine) and the add-on's fps counter. Same NSUserDefaults keys as the
+/// add-on's in-game editor, so both show the same values; changes apply at the next Play.
+struct GameSettingsSection: View {
+    @AppStorage("anomaly.addon.touch") private var touch = true
+    @AppStorage("anomaly.video.renderScale") private var scale: Double = 0
+    @AppStorage("anomaly.video.fps") private var fps = false
+    private let hasTouch = FileManager.default.fileExists(
+        atPath: (Bundle.main.privateFrameworksPath ?? "") + "/libxrtouch.dylib")
+
+    var body: some View {
+        Section {
+            if hasTouch {
+                Toggle(isOn: $touch) { Label("Touch Controls", systemImage: "hand.tap") }
+                Toggle(isOn: $fps) { Label("FPS Counter", systemImage: "speedometer") }
+                    .disabled(!touch)
+            }
+            Picker(selection: Binding(get: { (scale * 20).rounded() / 20 }, set: { scale = $0 })) {
+                Text("Auto").tag(0.0)
+                ForEach(Array(stride(from: 35, through: 100, by: 5)), id: \.self) { percent in
+                    Text("\(percent)%").tag(Double(percent) / 100)
+                }
+            } label: {
+                Label("Resolution", systemImage: "aspectratio")
+            }
+        } header: {
+            Text("Game Settings")
+        } footer: {
+            Text("Resolution is how sharp the 3D world is drawn: higher looks better but costs fps. Auto uses the game's own setting. The touch controls' ⚙ editor has the same settings in game.")
+        }
+    }
+}
+#endif
