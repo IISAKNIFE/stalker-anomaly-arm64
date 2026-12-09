@@ -38,3 +38,11 @@ if(NOT TARGET giflib)
 endif()
 
 target_link_libraries(xrEngine PUBLIC giflib gameinput_sdl SDL3::SDL3-static)
+
+# iPhone on-screen touch controls (UIKit overlay that pushes SDL keyboard/mouse events), with an in-game layout editor.
+# The engine only loads the add-on Frameworks/libxrtouch.dylib (xr_touch_controls.mm), which is built outside the app
+# build by tools/xrtouch/build.sh; without it the game runs as usual, with no touch controls.
+if(ANOMALY_IOS)
+    target_sources(xrEngine PRIVATE "${xrengine_dir}/xr_touch_loader.cpp")
+    target_compile_definitions(xrEngine PRIVATE XR_TOUCH_CONTROLS)
+endif()

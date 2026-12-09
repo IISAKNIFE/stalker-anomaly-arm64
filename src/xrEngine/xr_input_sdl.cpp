@@ -41,6 +41,29 @@
 
 #include "GameInput/Adapter.h"
 #include "GameInput/SdlPadSource.h"
+#ifdef XR_TOUCH_CONTROLS
+#include "IGame_Level.h"
+#include "xr_touch_controls.h"
+#include "XR_IOConsole.h"
+#include "xr_graphics_profile.h"
+
+float xr_touch::EngineRenderScale()
+{
+    if (!Console || !Console->GetCommand("r__render_scale"))
+        return 0.f;
+    float lo = 0.f, hi = 0.f;
+    return Console->GetFloat("r__render_scale", lo, hi);
+}
+
+void xr_touch::EngineSetRenderScale(float scale)
+{
+    if (!Console || !Console->GetCommand("r__render_scale"))
+        return;
+    string64 cmd;
+    xr_sprintf(cmd, "r__render_scale %.3f", scale);
+    xr_gfx::ExecuteUnlocked(cmd);
+}
+#endif
 
 // Defined in Xr_input.cpp
 extern bool g_exclusive;
@@ -112,6 +135,9 @@ struct XrInputSdl : public gameinput::IEngineInputSink
     gameinput::GameInput pad;
     gameinput::SdlPadSource pad_source;
     bool pad_ready = false;
+    // A controller was actually pressed or moved since the last screen touch. Being connected isn't enough to hide the
+    // touch controls: iOS can report a paired or built-in device the player never uses.
+    bool pad_in_use = false;
     Uint64 pad_last_ns = 0;
     float look_radians_per_count = 0.f;
     bool inited_events = false;
@@ -250,10 +276,19 @@ struct XrInputSdl : public gameinput::IEngineInputSink
         }
         if (IsPadEvent(e.type))
         {
+            NotePad(e);
             pad_source.HandleEvent(e);
             return true;
         }
         return false;
+    }
+
+    void NotePad(const SDL_Event& e)
+    {
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)
+            pad_in_use = true;
+        else if (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (e.gaxis.value > 16000 || e.gaxis.value < -16000))
+            pad_in_use = true;
     }
 
     void Gather()
@@ -269,7 +304,10 @@ struct XrInputSdl : public gameinput::IEngineInputSink
             mouse_events.insert(mouse_events.end(), buf, buf + n);
         while ((n = SDL_PeepEvents(buf, kMaxPeek, SDL_GETEVENT, SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED)) > 0)
             for (int i = 0; i < n; ++i)
+            {
+                NotePad(buf[i]);
                 pad_source.HandleEvent(buf[i]);
+            }
     }
 
     // ---- IEngineInputSink: controller layer -> receiver stack ----
@@ -752,6 +790,8 @@ void CInput::MouseUpdate()
         {
             if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && pad_hooks.other_input)
                 pad_hooks.other_input();
+            if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && IsTouchLike(e.button.which))
+                sdl->pad_in_use = false; // the player went back to the screen: bring the touch controls back
             if (IsTouchLike(e.button.which) && !sdl->ui_context)
                 break; // a tap in the world doesn't fire
             const int idx = MouseIndex(e.button.button);
@@ -817,6 +857,17 @@ void CInput::MouseUpdate()
 
 void CInput::PadUpdate()
 {
+#ifdef XR_TOUCH_CONTROLS
+    {
+        // On-screen controls: always, menus included, except while a level precaches or a controller is being played.
+        // In a dialog with a cursor (or the main menu) touches off the buttons go to the game as the cursor.
+        const bool pad_playing = sdl->pad_ready && sdl->pad_in_use && sdl->pad.devices().AnyConnected();
+        xr_touch::Mode mode = xr_touch::ModeHidden;
+        if (!pad_playing && !(g_pGameLevel && Device.dwPrecacheFrame))
+            mode = (sdl->ui_context || !g_pGameLevel) ? xr_touch::ModeMenu : xr_touch::ModeGameplay;
+        xr_touch::Update(sdl->Window(), mode);
+    }
+#endif
     if (!sdl->pad_ready)
         return;
 

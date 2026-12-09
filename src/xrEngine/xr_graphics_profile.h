@@ -27,6 +27,8 @@ ENGINE_API void EndUserConfig();
 
 // Runs the active profile's settings through the console with the lock off ("why" goes to the log).
 ENGINE_API void ApplyProfile(const char* why);
+// Runs a console command past the lock (the iPhone touch editor's render scale: the player's own choice).
+ENGINE_API void ExecuteUnlocked(const char* cmd);
 
 // default_controls is the game's own list of starting values (configs/default_controls.ltx, also the options menu's "Default" button).
 // It runs with this scope: it may set the locked settings the profile gives no value, so they start where the stock game starts,
