@@ -1,0 +1,48 @@
+name: Build macOS app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+
+      # libarchive and xz are needed by the mod manager in the full game build.
+      - name: Fetch submodules
+        run: |
+          git submodule update --init --depth 1 \
+            external/SDL external/openal-soft external/LuaJIT external/ogg \
+            external/vorbis external/theora external/SPIRV-Cross external/vkd3d \
+            external/sse2neon external/libarchive external/xz
+
+      - name: Install build tools
+        run: |
+          command -v ninja >/dev/null || brew install ninja
+          xcodebuild -version
+          cmake --version
+
+      - name: Configure
+        run: cmake --preset macos-arm64-release -DANOMALY_BUILD_ALL_MODULES=ON
+
+      - name: Build
+        run: cmake --build --preset macos-arm64-release --target anomaly
+
+      - name: Ad-hoc sign and zip
+        run: |
+          APP=build/macos-arm64-release/src/Platform/App/anomaly.app
+          # No certificate needed. Apple Silicon refuses to run code with no signature at all.
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" Anomaly-macOS-arm64.zip
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Anomaly-macOS-arm64
+          path: Anomaly-macOS-arm64.zip
+          if-no-files-found: error
